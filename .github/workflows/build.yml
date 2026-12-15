@@ -1,0 +1,770 @@
+name: Build Melly Colourisation Restore
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
+  workflow_dispatch:
+    inputs:
+      verify_models:
+        description: 'Verify both real AI models on Linux (downloads ~234 MB)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: Linux
+          - os: windows-2022
+            platform: Windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Create complete restoration application
+        run: |
+          set -eu
+          cat > 'engine.py' <<'MELLY_EOF'
+          """Melly Colourisation Restore — local image processing and DDColor inference."""
+          import os, hashlib, urllib.request, pathlib, json, math
+          import numpy as np
+          import cv2
+          from PIL import Image, ImageOps
+          
+          MODELS = {
+           'Quality (FP16)': ('ddcolor_paper_tiny.onnx','https://huggingface.co/ipsilondev/ddcolor-onnx/resolve/main/ddcolor_paper_tiny.onnx','324c626acebe624c3f10fcdf1ca85f3c1ba9e896f1457b2ad5072237e34b5c87',121324284),
+           'Fast (INT8)': ('ddcolor_tiny_512_int8.onnx','https://huggingface.co/toolsmonk/ddcolor-tiny/resolve/main/ddcolor_tiny_512_int8.onnx','e983347272b8e218edc974a0af2bd66f53b73212abb800e103c64806e4c14a14',112723138),
+          }
+          DEFAULT = dict(strength=100,saturation=100,warmth=0,tint=0,exposure=0,contrast=0,shadows=0,highlights=0,denoise=0,sharpness=0,fade=0,edge=55,source_color=0)
+          PRESETS = {
+           'Natural':{}, 'Soft vintage':{'saturation':78,'contrast':-7,'warmth':7,'fade':12},
+           'Vivid cinema':{'saturation':120,'contrast':13,'sharpness':10,'shadows':8},
+           'Portrait gentle':{'saturation':86,'warmth':4,'denoise':18,'shadows':7},
+           'Faded print recovery':{'contrast':25,'shadows':8,'sharpness':18,'denoise':25},
+           'Monochrome restored':{'strength':0,'contrast':15,'denoise':15,'sharpness':12},
+          }
+          MAX_PIXELS=24_000_000
+          
+          def load_image(path):
+              with Image.open(path) as im:
+                  if im.width*im.height>MAX_PIXELS: raise ValueError('This edition supports up to 24 megapixels. Resize a copy before opening.')
+                  im=ImageOps.exif_transpose(im)
+                  # Convert tagged RGB/CMYK images to sRGB where possible.
+                  if im.info.get('icc_profile'):
+                      try:
+                          import io
+                          from PIL import ImageCms
+                          im=ImageCms.profileToProfile(im,ImageCms.ImageCmsProfile(io.BytesIO(im.info['icc_profile'])),ImageCms.createProfile('sRGB'),outputMode='RGB')
+                      except Exception: pass
+                  if 'A' in im.getbands():
+                      base=Image.new('RGBA',im.size,'white'); base.alpha_composite(im.convert('RGBA')); im=base
+                  return np.array(im.convert('RGB'))
+          
+          def model_dir():
+              root=pathlib.Path(os.environ.get('LOCALAPPDATA',pathlib.Path.home()/'.local/share'))/'MellyColourisationRestore'/'models'
+              root.mkdir(parents=True,exist_ok=True); return root
+          
+          def sha256(path):
+              h=hashlib.sha256()
+              with open(path,'rb') as f:
+                  for part in iter(lambda:f.read(1024*1024),b''): h.update(part)
+              return h.hexdigest()
+          
+          def model_path(name): return model_dir()/MODELS[name][0]
+          
+          def obtain_model(name,progress=lambda x:None,local=None):
+              file,url,digest,size=MODELS[name]; dest=model_path(name)
+              if dest.exists() and dest.stat().st_size==size and sha256(dest)==digest:return dest
+              part=dest.with_suffix('.part')
+              try:
+                  if local:
+                      import shutil
+                      shutil.copyfile(local,part)
+                  else:
+                      progress('Downloading model — photographs stay on this computer.')
+                      req=urllib.request.Request(url,headers={'User-Agent':'MellyRestore/1.0'})
+                      with urllib.request.urlopen(req,timeout=60) as response,open(part,'wb') as out:
+                          n=0
+                          while True:
+                              block=response.read(1024*1024)
+                              if not block:break
+                              n+=len(block)
+                              if n>size:raise ValueError('Model download larger than expected.')
+                              out.write(block);progress(f'Downloading {name}: {100*n/size:.0f}%')
+                  progress('Verifying model integrity…')
+                  if part.stat().st_size!=size or sha256(part)!=digest:raise ValueError('Model checksum mismatch. Download refused; try again or import the verified file.')
+                  os.replace(part,dest);return dest
+              finally:
+                  if part.exists():part.unlink()
+          
+          def fit_image(rgb,maxside):
+              h,w=rgb.shape[:2]; scale=min(1,maxside/max(h,w));return cv2.resize(rgb,(max(1,round(w*scale)),max(1,round(h*scale))),interpolation=cv2.INTER_AREA) if scale<1 else rgb.copy()
+          
+          def to_lab(rgb):return cv2.cvtColor(rgb.astype(np.float32)/255,cv2.COLOR_RGB2LAB)
+          
+          def model_input(rgb):
+              small=cv2.resize(rgb,(512,512),interpolation=cv2.INTER_AREA if max(rgb.shape[:2])>512 else cv2.INTER_LINEAR)
+              lab=to_lab(small);lab[:,:,1:]=0
+              gray=cv2.cvtColor(lab,cv2.COLOR_LAB2RGB)
+              return np.ascontiguousarray(gray.transpose(2,0,1)[None],dtype=np.float32)
+          
+          class AIEngine:
+              def __init__(self):self.name=None;self.session=None
+              def predict(self,rgb,name,progress=lambda x:None):
+                  if self.name!=name or self.session is None:
+                      path=obtain_model(name,progress)
+                      progress('Loading neural network…')
+                      import onnxruntime as ort
+                      opt=ort.SessionOptions();opt.intra_op_num_threads=max(1,min(6,(os.cpu_count() or 2)-1));opt.inter_op_num_threads=1
+                      self.session=None;self.name=None
+                      self.session=ort.InferenceSession(str(path),sess_options=opt,providers=['CPUExecutionProvider']);self.name=name
+                  progress('AI is analysing the photograph…')
+                  inp=model_input(rgb); out=self.session.run(None,{self.session.get_inputs()[0].name:inp})[0]
+                  if out.shape!=(1,2,512,512) or not np.isfinite(out).all():raise ValueError(f'Unexpected neural model output: {out.shape}')
+                  return out[0].transpose(1,2,0).copy()
+          
+          def stroke_mask(shape,stroke):
+              h,w=shape;mask=np.zeros((h,w),np.uint8);r=max(1,round(stroke['size']*min(h,w)/2)); pts=[(round(x*(w-1)),round(y*(h-1))) for x,y in stroke['points']]
+              if not pts:return mask
+              for p in pts:cv2.circle(mask,p,r,255,-1,cv2.LINE_AA)
+              for a,b in zip(pts,pts[1:]):cv2.line(mask,a,b,255,2*r,cv2.LINE_AA)
+              return mask
+          
+          def guide_chroma(L,ab,amount):
+              if amount<=0:return ab
+              # Guided-filter style edge-aware smoothing: local linear model guided by original luminance.
+              g=L/100; radius=max(2,round(min(L.shape)*.008));k=(radius*2+1,)*2
+              mean=cv2.boxFilter(g,-1,k);var=cv2.boxFilter(g*g,-1,k)-mean*mean
+              for i in range(2):
+                  p=ab[:,:,i];mp=cv2.boxFilter(p,-1,k);cov=cv2.boxFilter(g*p,-1,k)-mean*mp
+                  a=cov/(var+.0015);b=mp-a*mean
+                  q=cv2.boxFilter(a,-1,k)*g+cv2.boxFilter(b,-1,k)
+                  ab[:,:,i]=p*(1-amount)+q*amount
+              return ab
+          
+          def render(rgb,chroma=None,settings=None,strokes=()):
+              p=DEFAULT|dict(settings or {});lab=to_lab(rgb);L=lab[:,:,0].copy();h,w=L.shape
+              if p['denoise']>0:
+                  den=cv2.fastNlMeansDenoising(np.uint8(np.clip(L*2.55,0,255)),None,1+float(p['denoise'])*.12,7,21).astype(np.float32)/2.55
+                  L=den
+              repairs=[s for s in strokes if s['tool']=='Repair']
+              if repairs:
+                  mask=np.zeros((h,w),np.uint8)
+                  for s in repairs:mask=cv2.max(mask,stroke_mask((h,w),s))
+                  if mask.any():L=cv2.inpaint(np.uint8(np.clip(L*2.55,0,255)),mask,max(2,min(12,round(min(h,w)*.006))),cv2.INPAINT_TELEA).astype(np.float32)/2.55
+              if chroma is None:ab=lab[:,:,1:].copy()*p['source_color']/100
+              else:
+                  ab=cv2.resize(chroma,(w,h),interpolation=cv2.INTER_LINEAR)
+                  ab=guide_chroma(L,ab,p['edge']/100)
+                  ab*=p['strength']/100
+                  ab=ab*(1-p['source_color']/100)+lab[:,:,1:]*(p['source_color']/100)
+              for s in strokes:
+                  if s['tool']=='Repair':continue
+                  m=stroke_mask((h,w),s).astype(np.float32)/255
+                  sigma=max(.5,s['size']*min(h,w)*s.get('soft',.25)*.35)
+                  m=cv2.GaussianBlur(m,(0,0),sigma)*s['opacity'];m=m[:,:,None]
+                  if s['tool']=='Desaturate':target=np.zeros((1,1,2),np.float32)
+                  else:
+                      c=np.array([[s['color']]],np.float32)/255;target=cv2.cvtColor(c,cv2.COLOR_RGB2LAB)[:,:,1:]
+                  ab=ab*(1-m)+target*m
+              ab*=p['saturation']/100;ab[:,:,0]+=p['tint']*.25;ab[:,:,1]+=p['warmth']*.35
+              v=L/100;v+=p['exposure']/100*.35;v=(v-.5)*(1+p['contrast']/100*1.4)+.5
+              v+=p['shadows']/100*.30*(1-np.clip(v,0,1))**2
+              v+=p['highlights']/100*.30*np.clip(v,0,1)**2
+              v=v*(1-p['fade']/100*.25)+p['fade']/100*.10
+              if p['sharpness']>0:v+=p['sharpness']/100*(v-cv2.GaussianBlur(v,(0,0),1.2))*1.7
+              # Reduce extreme chroma at black/white extremes to avoid implausible clipping.
+              v=np.clip(v,0,1);chroma_guard=np.minimum(1,np.minimum(v,1-v)*12+.13)
+              ab*=chroma_guard[:,:,None]
+              result=np.empty_like(lab);result[:,:,0]=v*100;result[:,:,1:]=np.clip(ab,-127,127)
+              return np.uint8(np.clip(cv2.cvtColor(result,cv2.COLOR_LAB2RGB)*255+.5,0,255))
+          
+          def export_image(rgb,path,quality=95,scale=1):
+              im=Image.fromarray(rgb)
+              if scale!=1:
+                  if im.width*im.height*scale*scale>MAX_PIXELS:raise ValueError('Export would exceed 24 megapixels.')
+                  im=im.resize((im.width*scale,im.height*scale),Image.Resampling.LANCZOS)
+              ext=pathlib.Path(path).suffix.lower();opts={}
+              if ext in ('.jpg','.jpeg'):opts=dict(quality=quality,subsampling=0,optimize=True)
+              elif ext=='.png':opts=dict(compress_level=5)
+              elif ext in ('.tif','.tiff'):opts=dict(compression='tiff_lzw')
+              im.save(path,**opts)
+          
+          def save_project(path,rgb,chroma,settings,strokes,source):
+              import zipfile,io
+              buf=io.BytesIO();Image.fromarray(rgb).save(buf,format='PNG')
+              meta=dict(version=1,source=source,settings=settings,strokes=strokes)
+              part=str(path)+'.tmp'
+              try:
+                  with zipfile.ZipFile(part,'w',compression=zipfile.ZIP_DEFLATED) as z:
+                      z.writestr('original.png',buf.getvalue());z.writestr('project.json',json.dumps(meta,allow_nan=False))
+                      if chroma is not None:
+                          b=io.BytesIO();np.save(b,chroma,allow_pickle=False);z.writestr('chroma.npy',b.getvalue())
+                  os.replace(part,path)
+              finally:
+                  if os.path.exists(part):os.unlink(part)
+          
+          def open_project(path):
+              import zipfile,io
+              with zipfile.ZipFile(path) as z:
+                  for n,limit in [('original.png',100_000_000),('project.json',5_000_000),('chroma.npy',4_000_000)]:
+                      if n in z.namelist() and z.getinfo(n).file_size>limit:raise ValueError('Project entry exceeds size limit.')
+                  meta=json.loads(z.read('project.json'));assert meta['version']==1,'Unsupported project version.'
+                  with Image.open(io.BytesIO(z.read('original.png'))) as im:
+                      if im.width*im.height>MAX_PIXELS:raise ValueError('Image is too large.')
+                      rgb=np.array(im.convert('RGB'))
+                  ab=np.load(io.BytesIO(z.read('chroma.npy')),allow_pickle=False) if 'chroma.npy' in z.namelist() else None
+                  if ab is not None and (ab.shape!=(512,512,2) or not np.isfinite(ab).all()):raise ValueError('Invalid chroma data.')
+                  settings={k:float(meta['settings'].get(k,v)) for k,v in DEFAULT.items()}
+                  if any(not math.isfinite(v) or abs(v)>200 for v in settings.values()):raise ValueError('Invalid settings.')
+                  strokes=meta['strokes']
+                  if len(strokes)>2000:raise ValueError('Too many brush strokes.')
+                  for s in strokes:
+                      if s['tool'] not in ('Colour brush','Desaturate','Repair') or not 0<s['size']<=.25 or not 0<=s['opacity']<=1 or any(not 0<=v<=1 for pt in s['points'] for v in pt) or len(s['color'])!=3 or any(not 0<=v<=255 for v in s['color']):raise ValueError('Invalid brush stroke.')
+                  return rgb,ab,settings,strokes,str(meta['source'])
+          MELLY_EOF
+          cat > 'app.py' <<'MELLY_EOF'
+          import tkinter as tk
+          from tkinter import ttk,filedialog,messagebox,colorchooser
+          from PIL import Image,ImageTk
+          import numpy as np
+          import pathlib,threading,queue,sys,json,os,copy,io,zipfile
+          import engine as E
+          
+          TITLE='Melly Colourisation Restore'
+          BG='#12131a'; PANEL='#1c1e29'; CARD='#272a38'; INK='#f0edf7'; MUTED='#a9a9be'; ACCENT='#a991fa'; GREEN='#7ce0b9'
+          class App:
+           def __init__(self,root):
+            self.root=root;root.title(TITLE);root.geometry('1280x850');root.minsize(880,620);root.configure(bg=BG)
+            self.rgb=None;self.small=None;self.chroma=None;self.strokes=[];self.redo=[];self.active=None;self.result=None;self.ai=E.AIEngine();self.busy=False;self.q=queue.Queue();self.pending=None;self.path=None;self.tkimg=None;self.zoom=1;self.pan=[0,0];self.rect=None
+            self.model=tk.StringVar(value='Quality (FP16)');self.view=tk.StringVar(value='Split');self.split=tk.DoubleVar(value=50);self.tool=tk.StringVar(value='Navigate');self.brush=tk.DoubleVar(value=4);self.opacity=tk.DoubleVar(value=85);self.color=(191,142,112);self.quality=tk.IntVar(value=95);self.scale=tk.StringVar(value='Original');self.status=tk.StringVar(value='Open a photograph to begin.');self.info=tk.StringVar(value='No photograph loaded');self.vars={};self.buttons=[]
+            self.style=ttk.Style();self.style.theme_use('clam');self.style.configure('.',background=PANEL,foreground=INK,font=('DejaVu Sans',10));self.style.configure('TCombobox',fieldbackground=CARD,foreground=INK,background=CARD,arrowcolor=INK);self.style.map('TCombobox',fieldbackground=[('readonly',CARD)],foreground=[('readonly',INK)]);self.style.configure('Horizontal.TProgressbar',background=ACCENT,troughcolor=CARD,bordercolor=CARD)
+            self.build();root.after(80,self.poll);root.protocol('WM_DELETE_WINDOW',self.close);root.bind('<Control-o>',lambda e:self.open());root.bind('<Control-s>',lambda e:self.export());root.bind('<Control-z>',lambda e:self.undo());root.bind('<Control-y>',lambda e:self.redo_stroke())
+           def label(self,parent,text='',size=10,color=INK,**kw):return tk.Label(parent,text=text,bg=parent['bg'],fg=color,font=('DejaVu Sans',size),**kw)
+           def button(self,parent,text,cmd,primary=False,pack=True,**kw):
+            b=tk.Button(parent,text=text,command=cmd,bg=ACCENT if primary else CARD,fg='#171223' if primary else INK,activebackground='#c0aafa' if primary else '#40455c',activeforeground='#171223' if primary else INK,relief='flat',bd=0,padx=12,pady=9,cursor='hand2',font=('DejaVu Sans',10,'bold' if primary else 'normal'),**kw);self.buttons.append(b)
+            if pack:b.pack(side='left',padx=3)
+            return b
+           def combo(self,parent,var,values,callback=None):
+            c=ttk.Combobox(parent,textvariable=var,values=values,state='readonly',width=20);c.pack(fill='x',pady=4)
+            if callback:c.bind('<<ComboboxSelected>>',lambda e:callback())
+            return c
+           def section(self,parent,text): self.label(parent,text,11,ACCENT,anchor='w').pack(fill='x',pady=(14,4))
+           def slider(self,parent,key,title,lo,hi,default=None,var=None,command=None):
+            line=tk.Frame(parent,bg=PANEL);line.pack(fill='x',pady=1);self.label(line,title,9,MUTED).pack(side='left');v=var or tk.DoubleVar(value=E.DEFAULT[key] if default is None else default)
+            if key:self.vars[key]=v
+            val=self.label(line,str(round(v.get())),9);val.pack(side='right')
+            def changed(x):val.config(text=str(round(float(x))));(command or self.schedule)()
+            v.trace_add('write',lambda *_:val.config(text=str(round(v.get()))));s=tk.Scale(parent,variable=v,from_=lo,to=hi,orient='horizontal',showvalue=False,command=changed,bg=PANEL,fg=INK,troughcolor=CARD,activebackground=ACCENT,highlightthickness=0,bd=0,sliderrelief='flat',sliderlength=16,resolution=1);s.pack(fill='x');return s
+           def build(self):
+            top=tk.Frame(self.root,bg=PANEL,padx=14,pady=12);top.pack(fill='x');self.label(top,'MELLY',21,ACCENT).pack(side='left');self.label(top,'  COLOURISATION RESTORE',10).pack(side='left');self.button(top,'Open photo',self.open);self.button(top,'Save image',self.export,True);self.button(top,'Batch',self.batch);self.button(top,'Project',self.project_menu);self.button(top,'Help',self.help)
+            bar=tk.Frame(self.root,bg=BG,padx=12,pady=7);bar.pack(fill='x');self.label(bar,'LOCAL AI  •  NON-DESTRUCTIVE EDITING',9,GREEN).pack(side='left');tk.Label(bar,textvariable=self.info,bg=BG,fg=MUTED).pack(side='right')
+            body=tk.Frame(self.root,bg=BG);body.pack(fill='both',expand=True,padx=12)
+            leftouter=tk.Frame(body,bg=PANEL,width=255);leftouter.pack(side='left',fill='y',padx=(0,8));leftouter.pack_propagate(False);lc=tk.Canvas(leftouter,bg=PANEL,highlightthickness=0);ls=ttk.Scrollbar(leftouter,orient='vertical',command=lc.yview);lc.configure(yscrollcommand=ls.set);ls.pack(side='right',fill='y');lc.pack(side='left',fill='both',expand=True);left=tk.Frame(lc,bg=PANEL,padx=10,pady=9);lw=lc.create_window((0,0),window=left,anchor='nw');left.bind('<Configure>',lambda e:lc.configure(scrollregion=lc.bbox('all')));lc.bind('<Configure>',lambda e:lc.itemconfigure(lw,width=e.width));lc.bind('<Button-4>',lambda e:lc.yview_scroll(-3,'units'));lc.bind('<Button-5>',lambda e:lc.yview_scroll(3,'units'))
+            self.section(left,'01 / AI COLOURISATION');self.label(left,'Neural network',9,MUTED).pack(anchor='w');self.combo(left,self.model,list(E.MODELS));self.button(left,'Colourise photo',self.colorize,True,False).pack(fill='x',pady=4);self.button(left,'Download selected model',self.download,False,False).pack(fill='x',pady=3);self.button(left,'Import verified model',self.import_model,False,False).pack(fill='x',pady=3)
+            self.label(left,'One-time download: 113–121 MB.\nProcessing stays on your device.',9,MUTED,justify='left').pack(anchor='w',pady=4)
+            self.section(left,'02 / LOCAL RETOUCH');self.combo(left,self.tool,['Navigate','Colour brush','Desaturate','Repair','Eyedropper']);self.swatch=self.button(left,'Choose brush colour',self.choose_color,False,False);self.swatch.pack(fill='x',pady=3);self.swatch.config(bg='#bf8e70',fg='#171223');self.slider(left,None,'Brush size (%)',1,25,var=self.brush,command=lambda:None);self.slider(left,None,'Brush opacity (%)',5,100,var=self.opacity,command=lambda:None)
+            a=tk.Frame(left,bg=PANEL);a.pack(fill='x',pady=5);self.button(a,'Undo',self.undo);self.button(a,'Redo',self.redo_stroke);self.button(left,'Clear brush edits',self.clear_edits,False,False).pack(fill='x',pady=3)
+            self.section(left,'03 / EXPORT');self.combo(left,self.scale,['Original','2× enlargement']);self.slider(left,None,'JPEG quality',60,100,var=self.quality,command=lambda:None);self.label(left,'PNG • JPEG • TIFF\nOriginal pixels retained by default.',9,MUTED,justify='left').pack(anchor='w')
+            middle=tk.Frame(body,bg=BG);middle.pack(side='left',fill='both',expand=True)
+            nav=tk.Frame(middle,bg=PANEL,padx=5,pady=5);nav.pack(fill='x');
+            for name in ['Original','Split','Restored']:
+             self.button(nav,name,lambda n=name:self.change_view(n))
+            self.button(nav,'Fit',self.fit);self.button(nav,'−',lambda:self.do_zoom(.8));self.button(nav,'+',lambda:self.do_zoom(1.25))
+            self.canvas=tk.Canvas(middle,bg='#0d0e14',highlightthickness=0,cursor='crosshair');self.canvas.pack(fill='both',expand=True,pady=(6,0));self.canvas.bind('<Configure>',lambda e:self.draw());self.canvas.bind('<Button-1>',self.press);self.canvas.bind('<B1-Motion>',self.drag);self.canvas.bind('<ButtonRelease-1>',self.release);self.canvas.bind('<MouseWheel>',lambda e:self.do_zoom(1.15 if e.delta>0 else .87));self.canvas.bind('<Button-4>',lambda e:self.do_zoom(1.15));self.canvas.bind('<Button-5>',lambda e:self.do_zoom(.87))
+            splitbar=tk.Frame(middle,bg=PANEL,padx=8);splitbar.pack(fill='x');self.label(splitbar,'BEFORE / AFTER',9,MUTED).pack(side='left');tk.Scale(splitbar,from_=0,to=100,variable=self.split,orient='horizontal',showvalue=False,command=lambda v:self.draw(),bg=PANEL,troughcolor=CARD,highlightthickness=0,bd=0,sliderlength=16).pack(side='left',fill='x',expand=True)
+            right=tk.Frame(body,bg=PANEL,width=260);right.pack(side='right',fill='y',padx=(8,0));right.pack_propagate(False);rc=tk.Canvas(right,bg=PANEL,highlightthickness=0);sb=ttk.Scrollbar(right,orient='vertical',command=rc.yview);rc.configure(yscrollcommand=sb.set);sb.pack(side='right',fill='y');rc.pack(side='left',fill='both',expand=True);inner=tk.Frame(rc,bg=PANEL,padx=10,pady=4);win=rc.create_window((0,0),window=inner,anchor='nw');inner.bind('<Configure>',lambda e:rc.configure(scrollregion=rc.bbox('all')));rc.bind('<Configure>',lambda e:rc.itemconfigure(win,width=e.width));rc.bind('<Button-4>',lambda e:rc.yview_scroll(-3,'units'));rc.bind('<Button-5>',lambda e:rc.yview_scroll(3,'units'))
+            self.section(inner,'COLOUR GRADING');self.preset=tk.StringVar(value='Natural');self.combo(inner,self.preset,list(E.PRESETS),self.apply_preset)
+            for k,t,lo,hi in [('strength','AI colour strength',0,150),('saturation','Saturation',0,160),('warmth','Warmth',-100,100),('tint','Magenta / green',-100,100),('source_color','Retain source colour',0,100),('edge','Edge-aware colour smoothing',0,100)]:self.slider(inner,k,t,lo,hi)
+            self.section(inner,'LIGHT & DETAIL')
+            for k,t,lo,hi in [('exposure','Exposure',-100,100),('contrast','Contrast',-60,100),('shadows','Shadows',-100,100),('highlights','Highlights',-100,100),('denoise','Noise reduction',0,100),('sharpness','Detail sharpening',0,100),('fade','Matte fade',0,100)]:self.slider(inner,k,t,lo,hi)
+            self.button(inner,'Reset adjustments',self.reset,False,False).pack(fill='x',pady=10)
+            footer=tk.Frame(self.root,bg=PANEL,padx=12,pady=8);footer.pack(fill='x',pady=(8,0));tk.Label(footer,textvariable=self.status,bg=PANEL,fg=GREEN,anchor='w').pack(side='left',fill='x',expand=True);self.progress=ttk.Progressbar(footer,mode='indeterminate',length=150);self.progress.pack(side='right');self.draw()
+           def settings(self):return {k:v.get() for k,v in self.vars.items()}
+           def apply_preset(self):
+            for k,v in (E.DEFAULT|E.PRESETS[self.preset.get()]).items():self.vars[k].set(v)
+            self.schedule()
+           def reset(self):self.preset.set('Natural');self.apply_preset()
+           def schedule(self):
+            if self.small is None:return
+            if self.pending:self.root.after_cancel(self.pending)
+            self.pending=self.root.after(100,self.preview)
+           def preview(self):
+            self.pending=None
+            if self.small is None:return
+            try:self.result=E.render(self.small,self.chroma,self.settings(),self.strokes);self.draw()
+            except Exception as ex:self.status.set(str(ex))
+           def open(self):
+            if self.busy:return
+            p=filedialog.askopenfilename(filetypes=[('Photographs','*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff'),('All files','*')]);
+            if p:self.load(p)
+           def load(self,p):
+            try:self.rgb=E.load_image(p)
+            except Exception as ex:messagebox.showerror(TITLE,str(ex));return
+            self.path=p;self.small=E.fit_image(self.rgb,1150);self.chroma=None;self.strokes=[];self.redo=[];self.active=None;self.zoom=1;self.pan=[0,0];self.reset();self.info.set(f'{pathlib.Path(p).name}  •  {self.rgb.shape[1]} × {self.rgb.shape[0]}');self.status.set('Photo loaded. Choose Colourise photo or use manual restoration.');self.preview()
+           def draw(self):
+            c=self.canvas;c.delete('all');cw=max(1,c.winfo_width());ch=max(1,c.winfo_height())
+            if self.small is None or self.result is None:
+             c.create_text(cw/2,ch*.43,text='Melly Colourisation Restore',fill=INK,font=('DejaVu Sans',24,'bold'));c.create_text(cw/2,ch*.53,text='Open a black-and-white photo to begin\nAI colour • Manual restoration • Full-resolution export',fill=MUTED,font=('DejaVu Sans',12),justify='center');return
+            h,w=self.small.shape[:2];f=min(cw/w,ch/h)*self.zoom;dw=max(1,round(w*f));dh=max(1,round(h*f));x=(cw-dw)/2+self.pan[0];y=(ch-dh)/2+self.pan[1];self.rect=(x,y,dw,dh)
+            # Crop to viewport before resampling so zoom never allocates enormous buffers.
+            x0=max(0,int(x));y0=max(0,int(y));x1=min(cw,int(x+dw));y1=min(ch,int(y+dh));
+            if x1<=x0 or y1<=y0:return
+            bounds=((x0-x)/f,(y0-y)/f,(x1-x)/f,(y1-y)/f)
+            def crop(arr):return Image.fromarray(arr).transform((x1-x0,y1-y0),Image.Transform.EXTENT,bounds,Image.Resampling.BILINEAR)
+            view=self.view.get(); im=crop(self.small if view=='Original' else self.result)
+            if view=='Split':
+             line=x+dw*self.split.get()/100; cut=max(0,min(im.width,round(line-x0)))
+             if cut:im.paste(crop(self.small).crop((0,0,cut,im.height)),(0,0))
+            self.tkimg=ImageTk.PhotoImage(im);c.create_image(x0,y0,anchor='nw',image=self.tkimg)
+            if view=='Split' and x0<line<x1:c.create_line(line,y0,line,y1,fill='#ffffff',width=2);c.create_oval(line-9,(y0+y1)/2-9,line+9,(y0+y1)/2+9,fill=ACCENT,outline='white')
+            c.create_text(12,12,anchor='nw',text=view.upper(),fill='white',font=('DejaVu Sans',10,'bold'))
+            if self.active and self.active['points']:
+             pts=[(x+a*dw,y+b*dh) for a,b in self.active['points']];col='#ff9b9b' if self.active['tool']=='Repair' else '#'+''.join(f'{n:02x}' for n in self.active['color']);sz=max(2,self.active['size']*min(dw,dh));
+             if len(pts)>1:c.create_line(*[v for p in pts for v in p],fill=col,width=sz,capstyle='round',joinstyle='round',stipple='gray50')
+             else:a,b=pts[0];c.create_oval(a-sz/2,b-sz/2,a+sz/2,b+sz/2,fill=col,outline='',stipple='gray50')
+           def change_view(self,v):self.view.set(v);self.draw()
+           def fit(self):self.zoom=1;self.pan=[0,0];self.draw()
+           def do_zoom(self,ratio):self.zoom=max(.5,min(8,self.zoom*ratio));self.draw()
+           def point(self,e):
+            if not self.rect:return None
+            x,y,w,h=self.rect;return ((e.x-x)/w,(e.y-y)/h)
+           def press(self,e):
+            if self.busy or self.small is None:return
+            tool=self.tool.get();pt=self.point(e)
+            if tool=='Navigate':self.last=(e.x,e.y);return
+            if not pt or not all(0<=v<=1 for v in pt):return
+            if tool=='Eyedropper':
+             h,w=self.result.shape[:2];self.color=tuple(int(v) for v in self.result[min(h-1,int(pt[1]*h)),min(w-1,int(pt[0]*w))]);self.update_swatch();self.tool.set('Colour brush');return
+            self.view.set('Restored');self.active={'tool':tool,'points':[pt],'size':self.brush.get()/100,'opacity':self.opacity.get()/100,'color':self.color,'soft':.3};self.draw()
+           def drag(self,e):
+            if self.busy or self.small is None:return
+            if self.tool.get()=='Navigate' and hasattr(self,'last'):
+             self.pan[0]+=e.x-self.last[0];self.pan[1]+=e.y-self.last[1];self.last=(e.x,e.y);self.draw()
+            elif self.active:
+             pt=self.point(e);self.active['points'].append(tuple(max(0,min(1,v)) for v in pt));self.draw()
+           def release(self,e):
+            if self.active:self.strokes.append(self.active);self.active=None;self.redo=[];self.preview()
+           def choose_color(self):
+            rgb,_=colorchooser.askcolor(self.color,parent=self.root)
+            if rgb:self.color=tuple(round(x) for x in rgb);self.update_swatch()
+           def update_swatch(self):self.swatch.config(bg='#'+''.join(f'{n:02x}' for n in self.color),fg='#13131a' if sum(self.color)>350 else 'white')
+           def undo(self):
+            if not self.busy and self.strokes:self.redo.append(self.strokes.pop());self.preview()
+           def redo_stroke(self):
+            if not self.busy and self.redo:self.strokes.append(self.redo.pop());self.preview()
+           def clear_edits(self):
+            if not self.busy and self.strokes and messagebox.askyesno(TITLE,'Remove all brush and scratch repair edits?'):self.strokes=[];self.redo=[];self.preview()
+           def start(self,task,done):
+            if self.busy:return
+            self.busy=True;self.done=done;self.progress.start(12)
+            for b in self.buttons:b.configure(state='disabled')
+            def run():
+             try:self.q.put(('done',task(lambda x:self.q.put(('status',x)))))
+             except Exception as ex:self.q.put(('error',str(ex)))
+            threading.Thread(target=run,daemon=True).start()
+           def poll(self):
+            try:
+             while True:
+              kind,data=self.q.get_nowait()
+              if kind=='status':self.status.set(data)
+              else:
+               self.busy=False;self.progress.stop()
+               for b in self.buttons:b.configure(state='normal')
+               if kind=='error':self.status.set('Operation failed. Your original photo is unchanged.');messagebox.showerror(TITLE,data)
+               else:self.done(data)
+            except queue.Empty:pass
+            self.root.after(80,self.poll)
+           def download(self):
+            name=self.model.get()
+            if not messagebox.askyesno(TITLE,f'Download and verify the {name} model? About {E.MODELS[name][3]/1e6:.0f} MB. No photos are uploaded.'):return
+            self.start(lambda p:E.obtain_model(name,p),lambda x:self.status.set('Model ready. Colourisation can now run offline.'))
+           def import_model(self):
+            name=self.model.get();p=filedialog.askopenfilename(filetypes=[('ONNX model','*.onnx')]);
+            if p:self.start(lambda cb:E.obtain_model(name,cb,local=p),lambda x:self.status.set('Verified model imported successfully.'))
+           def colorize(self):
+            if self.rgb is None or self.busy:return
+            name=self.model.get();rgb=self.rgb
+            if not E.model_path(name).exists() and not messagebox.askyesno(TITLE,f'The selected model needs a one-time {E.MODELS[name][3]/1e6:.0f} MB download. Continue?'):return
+            def done(ab):self.chroma=ab;self.vars['strength'].set(100);self.vars['source_color'].set(0);self.preview();self.status.set('AI colourisation complete. Refine the colours or export your restored photo.')
+            self.start(lambda cb:self.ai.predict(rgb,name,cb),done)
+           def export(self):
+            if self.rgb is None or self.busy:return
+            p=filedialog.asksaveasfilename(defaultextension='.png',initialfile=pathlib.Path(self.path).stem+'_restored.png',filetypes=[('PNG lossless','*.png'),('JPEG','*.jpg'),('TIFF','*.tiff')]);
+            if not p:return
+            if self.path and pathlib.Path(p).resolve()==pathlib.Path(self.path).resolve():messagebox.showwarning(TITLE,'Choose a different name to preserve the original.');return
+            rgb,ab,settings,strokes,q,scale=self.rgb,self.chroma,self.settings(),copy.deepcopy(self.strokes),self.quality.get(),2 if self.scale.get().startswith('2') else 1
+            def task(cb):cb('Rendering at original resolution…');out=E.render(rgb,ab,settings,strokes);E.export_image(out,p,q,scale);return p
+            self.start(task,lambda x:self.status.set('Saved '+str(x)))
+           def batch(self):
+            if self.busy:return
+            paths=filedialog.askopenfilenames(title='Choose photographs for AI batch processing',filetypes=[('Photographs','*.jpg *.jpeg *.png *.webp *.bmp *.tif *.tiff')]);
+            if not paths:return
+            dest=filedialog.askdirectory(title='Choose output folder');
+            if not dest:return
+            name=self.model.get();settings=self.settings()
+            if not messagebox.askyesno(TITLE,f'Colourise {len(paths)} photos using {name}? Current grading applies; brush edits are not included. Model downloads if required. PNG copies will be saved separately.'):return
+            def task(cb):
+             good=0;errors=[]
+             for i,p in enumerate(paths):
+              try:
+               cb(f'Batch {i+1}/{len(paths)} — {pathlib.Path(p).name}');rgb=E.load_image(p);ab=self.ai.predict(rgb,name,lambda s:cb(f'{i+1}/{len(paths)}: {s}'));out=E.render(rgb,ab,settings);base=pathlib.Path(dest)/(pathlib.Path(p).stem+'_restored.png');j=1
+               while base.exists():base=pathlib.Path(dest)/(pathlib.Path(p).stem+f'_restored_{j}.png');j+=1
+               E.export_image(out,base);good+=1
+              except Exception as ex:errors.append(f'{pathlib.Path(p).name}: {ex}')
+             return good,errors
+            def done(result):
+             good,errors=result;self.status.set(f'Batch complete: {good} saved, {len(errors)} failed.');messagebox.showinfo(TITLE,self.status.get()+('\n\n'+'\n'.join(errors[:8]) if errors else ''))
+            self.start(task,done)
+           def project_menu(self):
+            m=tk.Menu(self.root,tearoff=False,bg=CARD,fg=INK);m.add_command(label='Save editable project…',command=self.save_project);m.add_command(label='Open editable project…',command=self.open_project);m.tk_popup(self.root.winfo_pointerx(),self.root.winfo_pointery())
+           def save_project(self):
+            if self.rgb is None or self.busy:return
+            p=filedialog.asksaveasfilename(defaultextension='.melly',initialfile=pathlib.Path(self.path).stem+'.melly',filetypes=[('Melly project','*.melly')]);
+            if not p:return
+            rgb,ab,settings,strokes=self.rgb,self.chroma,self.settings(),copy.deepcopy(self.strokes);source=pathlib.Path(self.path).name
+            def task(cb):
+             cb('Saving editable project…');E.save_project(p,rgb,ab,settings,strokes,source);return p
+            self.start(task,lambda x:self.status.set('Saved editable project: '+str(x)))
+           def open_project(self):
+            if self.busy:return
+            p=filedialog.askopenfilename(filetypes=[('Melly project','*.melly')]);
+            if not p:return
+            def done(data):
+             self.rgb,self.chroma,settings,self.strokes,source=data;self.path=p;self.small=E.fit_image(self.rgb,1150);self.redo=[];self.active=None;self.result=None;self.fit();self.preset.set('Natural')
+             for k,v in settings.items():self.vars[k].set(v)
+             self.info.set(f'{source}  •  {self.rgb.shape[1]} × {self.rgb.shape[0]}');self.preview();self.status.set('Editable project restored.')
+            self.start(lambda cb:E.open_project(p),done)
+           def help(self):messagebox.showinfo(TITLE,'1. Open a photograph.\n2. Select Quality or Fast and click Colourise photo.\n3. Refine the result with colour controls.\n4. Use Colour brush to tint specific areas, Desaturate to remove unwanted colour, Repair to paint across scratches, and Eyedropper to sample a colour.\n5. Use the split slider to compare. Save as PNG, JPEG or TIFF.\n\nAI predicts plausible colours; it cannot know original historical colours. Repair is conventional inpainting, not generative reconstruction. Models run on CPU and may take time. Up to 24 megapixels. Your photographs are never uploaded by this application.\n\nAI engine: DDColor (Kang et al., ICCV 2023), Apache 2.0. ONNX conversions: ipsilondev and toolsmonk.')
+           def close(self):
+            if self.busy and not messagebox.askyesno(TITLE,'An operation is running. Exit anyway?'):return
+            self.root.destroy()
+          if __name__=='__main__':
+           root=tk.Tk();app=App(root)
+           if len(sys.argv)>1 and os.path.isfile(sys.argv[1]):app.load(sys.argv[1])
+           root.mainloop()
+          MELLY_EOF
+          cat > 'test_engine.py' <<'MELLY_EOF'
+          import unittest,tempfile,pathlib
+          import numpy as np
+          from PIL import Image
+          import engine as E
+          class Tests(unittest.TestCase):
+           def setUp(self):
+            self.rgb=np.repeat(np.tile(np.linspace(30,225,96,dtype=np.uint8),(64,1))[:,:,None],3,axis=2)
+           def test_input(self):
+            x=E.model_input(self.rgb);self.assertEqual(x.shape,(1,3,512,512));self.assertEqual(x.dtype,np.float32);self.assertTrue(np.allclose(x[:,0],x[:,1],atol=.001))
+           def test_colour_preserves_shape(self):
+            ab=np.zeros((512,512,2),np.float32);ab[:,:,0]=25;ab[:,:,1]=20
+            out=E.render(self.rgb,ab);self.assertEqual(out.shape,self.rgb.shape);self.assertGreater(np.mean(np.abs(out[:,:,0].astype(float)-out[:,:,1])),10)
+            mono=E.render(self.rgb,ab,{'strength':0});self.assertLess(np.abs(mono[:,:,0].astype(float)-mono[:,:,1]).mean(),1)
+           def test_brush_and_repair(self):
+            s=dict(tool='Colour brush',points=[(.3,.3),(.6,.6)],size=.2,opacity=1,color=(150,80,30))
+            out=E.render(self.rgb,None,{},[s]);self.assertGreater(abs(int(out[28,42,0])-int(out[28,42,2])),12)
+            s['tool']='Repair';out=E.render(self.rgb,None,{},[s]);self.assertEqual(out.shape,self.rgb.shape)
+           def test_export(self):
+            with tempfile.TemporaryDirectory() as p:
+             for ext in ['png','jpg','tiff']:
+              path=pathlib.Path(p)/('test.'+ext);E.export_image(self.rgb,path);self.assertEqual(E.load_image(path).shape,self.rgb.shape)
+           def test_presets(self):
+            for p in E.PRESETS.values():self.assertEqual(E.render(self.rgb,None,p).shape,self.rgb.shape)
+          if __name__=='__main__':unittest.main()
+          MELLY_EOF
+          cat > 'verify_models.py' <<'MELLY_EOF'
+          """Optional CI check; downloads the two actual models and runs CPU inference."""
+          import engine as E
+          import numpy as np
+          import cv2
+          rgb=np.full((256,320,3),160,np.uint8)
+          cv2.rectangle(rgb,(0,160),(320,255),(65,65,65),-1)
+          cv2.circle(rgb,(240,55),30,(230,230,230),-1)
+          cv2.rectangle(rgb,(60,90),(180,195),(120,120,120),-1)
+          cv2.fillConvexPoly(rgb,np.array([[40,90],[120,35],[200,90]]),(45,45,45))
+          a=E.AIEngine()
+          for name in E.MODELS:
+              ab=a.predict(rgb,name,print);out=E.render(rgb,ab)
+              assert out.shape==rgb.shape and np.isfinite(ab).all()
+              print(name,'inference passed; chroma standard deviation',float(ab.std()))
+          MELLY_EOF
+          cat > 'requirements.txt' <<'MELLY_EOF'
+          numpy==1.26.4
+          opencv-python-headless==4.11.0.86
+          Pillow==11.3.0
+          onnxruntime==1.22.1
+          pyinstaller==6.14.2
+          MELLY_EOF
+          cat > 'README.txt' <<'MELLY_EOF'
+          MELLY COLOURISATION RESTORE — Version 1.0
+          A local desktop photo restoration and AI colourisation application.
+          
+          INSTALL / BUILD (NO TERMINAL NEEDED FOR GITHUB)
+          1. Create a GitHub repository named Melly-Colourisation-Restore (private initially).
+          2. Add a file named .github/workflows/build.yml.
+          3. Paste the entire supplied Melly_Colourisation_Restore_Build_Code.txt and commit.
+          4. Open Actions; click the successful build; download the Linux or Windows artifact.
+          5. Extract the artifact ZIP, then extract the Linux .tar.gz (or Windows .zip) inside it.
+          6. Open the extracted Melly-Colourisation-Restore folder and double-click the executable of the same name (Windows: .exe). Keep the _internal directory beside it. On Linux, if needed, right-click the executable > Properties > Permissions > allow executing as a program. Some file managers need you to choose Run when opening an executable. Built for x86-64 Linux (Ubuntu 22.04 or newer compatible glibc) and x86-64 Windows; actual compatibility must be tested on your machine.
+          
+          FIRST USE
+          Open a photo, choose Quality (FP16) or Fast (INT8), click Colourise photo. The program asks permission before downloading the selected pretrained model (121 or 113 MB). It verifies SHA-256 and stores the file locally. If downloading fails, use Import verified model with the exact model file downloaded from the links below. You can operate all manual editing tools before obtaining the models. Subsequent AI use works offline. CPU inference can be slow and uses considerable RAM. Start with a small photo. The program is designed for photos up to 24 MP; 2x export is conventional Lanczos enlargement, not AI super-resolution. For best results use a clean high-resolution scan.
+          
+          TOOLS
+          Compare original and restored views; move the split slider. Navigate/pan and zoom. Select Colour brush to paint chroma without replacing luminance; Desaturate to remove local chroma; Repair to mark scratches for conventional OpenCV inpainting; Eyedropper to sample colour. Undo/redo brush strokes. Adjust colour strength, saturation, tint, warmth, source colour, edge smoothing, exposure, contrast, shadows, highlights, denoise, sharpness and fade. Presets are editable. Export PNG/JPEG/TIFF. Batch processes multiple images into new PNG copies (no brush edits). Project > Save editable project stores an embedded RGB copy, predicted chroma, grading settings and brush strokes. Never overwrite your original scan. The preview uses reduced resolution; export renders at original resolution by default. Repairs are not generative reconstruction. AI guesses plausible colours, not verified historical colours. No photographs are uploaded; internet is required for the initial model download and GitHub build.
+          
+          OPTIONAL MODEL TEST
+          In Actions, select Build Melly Colourisation Restore, Run workflow, enable Verify both AI models. This runs the real networks on a synthetic test image on Linux before packaging. Model files are not included in the build output. The normal workflow checks image processing and packages the program without testing the external weights.
+          
+          MODEL SOURCES / ATTRIBUTION
+          DDColor: Towards Photo-Realistic Image Colorization via Dual Decoders, Kang et al., ICCV 2023.
+          https://github.com/piddnad/DDColor (Apache 2.0)
+          Quality: https://huggingface.co/ipsilondev/ddcolor-onnx/resolve/main/ddcolor_paper_tiny.onnx
+          SHA256: 324c626acebe624c3f10fcdf1ca85f3c1ba9e896f1457b2ad5072237e34b5c87
+          Fast: https://huggingface.co/toolsmonk/ddcolor-tiny/resolve/main/ddcolor_tiny_512_int8.onnx
+          SHA256: e983347272b8e218edc974a0af2bd66f53b73212abb800e103c64806e4c14a14
+          These are two precision variants of the same DDColor-tiny architecture, not two unrelated AI models. Their actual relative performance depends on your CPU. See model cards and upstream license. This application is an independent UI and processing pipeline, not the original DDColor project. Dependencies have their own licences. If redistributing, retain notices and review the applicable licences.
+          
+          TEST STATUS
+          Local unit tests: input tensor, synthetic chroma rendering, brush, scratch repair, presets, exports. Local Tk UI test: open image, brush, undo/redo, project round-trip. No neural inference or packaged application tested in this environment (network unavailable; ONNX Runtime absent). GitHub compilation and actual model inference need verification. Screenshot is an original grayscale sample of astronaut Eileen Collins from scikit-image/NASA, not an AI colourisation result.
+          MELLY_EOF
+          cat > 'DDColor-LICENSE.txt' <<'MELLY_EOF'
+          
+                                           Apache License
+                                     Version 2.0, January 2004
+                                  http://www.apache.org/licenses/
+          
+             TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+          
+             1. Definitions.
+          
+                "License" shall mean the terms and conditions for use, reproduction,
+                and distribution as defined by Sections 1 through 9 of this document.
+          
+                "Licensor" shall mean the copyright owner or entity authorized by
+                the copyright owner that is granting the License.
+          
+                "Legal Entity" shall mean the union of the acting entity and all
+                other entities that control, are controlled by, or are under common
+                control with that entity. For the purposes of this definition,
+                "control" means (i) the power, direct or indirect, to cause the
+                direction or management of such entity, whether by contract or
+                otherwise, or (ii) ownership of fifty percent (50%) or more of the
+                outstanding shares, or (iii) beneficial ownership of such entity.
+          
+                "You" (or "Your") shall mean an individual or Legal Entity
+                exercising permissions granted by this License.
+          
+                "Source" form shall mean the preferred form for making modifications,
+                including but not limited to software source code, documentation
+                source, and configuration files.
+          
+                "Object" form shall mean any form resulting from mechanical
+                transformation or translation of a Source form, including but
+                not limited to compiled object code, generated documentation,
+                and conversions to other media types.
+          
+                "Work" shall mean the work of authorship, whether in Source or
+                Object form, made available under the License, as indicated by a
+                copyright notice that is included in or attached to the work
+                (an example is provided in the Appendix below).
+          
+                "Derivative Works" shall mean any work, whether in Source or Object
+                form, that is based on (or derived from) the Work and for which the
+                editorial revisions, annotations, elaborations, or other modifications
+                represent, as a whole, an original work of authorship. For the purposes
+                of this License, Derivative Works shall not include works that remain
+                separable from, or merely link (or bind by name) to the interfaces of,
+                the Work and Derivative Works thereof.
+          
+                "Contribution" shall mean any work of authorship, including
+                the original version of the Work and any modifications or additions
+                to that Work or Derivative Works thereof, that is intentionally
+                submitted to Licensor for inclusion in the Work by the copyright owner
+                or by an individual or Legal Entity authorized to submit on behalf of
+                the copyright owner. For the purposes of this definition, "submitted"
+                means any form of electronic, verbal, or written communication sent
+                to the Licensor or its representatives, including but not limited to
+                communication on electronic mailing lists, source code control systems,
+                and issue tracking systems that are managed by, or on behalf of, the
+                Licensor for the purpose of discussing and improving the Work, but
+                excluding communication that is conspicuously marked or otherwise
+                designated in writing by the copyright owner as "Not a Contribution."
+          
+                "Contributor" shall mean Licensor and any individual or Legal Entity
+                on behalf of whom a Contribution has been received by Licensor and
+                subsequently incorporated within the Work.
+          
+             2. Grant of Copyright License. Subject to the terms and conditions of
+                this License, each Contributor hereby grants to You a perpetual,
+                worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+                copyright license to reproduce, prepare Derivative Works of,
+                publicly display, publicly perform, sublicense, and distribute the
+                Work and such Derivative Works in Source or Object form.
+          
+             3. Grant of Patent License. Subject to the terms and conditions of
+                this License, each Contributor hereby grants to You a perpetual,
+                worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+                (except as stated in this section) patent license to make, have made,
+                use, offer to sell, sell, import, and otherwise transfer the Work,
+                where such license applies only to those patent claims licensable
+                by such Contributor that are necessarily infringed by their
+                Contribution(s) alone or by combination of their Contribution(s)
+                with the Work to which such Contribution(s) was submitted. If You
+                institute patent litigation against any entity (including a
+                cross-claim or counterclaim in a lawsuit) alleging that the Work
+                or a Contribution incorporated within the Work constitutes direct
+                or contributory patent infringement, then any patent licenses
+                granted to You under this License for that Work shall terminate
+                as of the date such litigation is filed.
+          
+             4. Redistribution. You may reproduce and distribute copies of the
+                Work or Derivative Works thereof in any medium, with or without
+                modifications, and in Source or Object form, provided that You
+                meet the following conditions:
+          
+                (a) You must give any other recipients of the Work or
+                    Derivative Works a copy of this License; and
+          
+                (b) You must cause any modified files to carry prominent notices
+                    stating that You changed the files; and
+          
+                (c) You must retain, in the Source form of any Derivative Works
+                    that You distribute, all copyright, patent, trademark, and
+                    attribution notices from the Source form of the Work,
+                    excluding those notices that do not pertain to any part of
+                    the Derivative Works; and
+          
+                (d) If the Work includes a "NOTICE" text file as part of its
+                    distribution, then any Derivative Works that You distribute must
+                    include a readable copy of the attribution notices contained
+                    within such NOTICE file, excluding those notices that do not
+                    pertain to any part of the Derivative Works, in at least one
+                    of the following places: within a NOTICE text file distributed
+                    as part of the Derivative Works; within the Source form or
+                    documentation, if provided along with the Derivative Works; or,
+                    within a display generated by the Derivative Works, if and
+                    wherever such third-party notices normally appear. The contents
+                    of the NOTICE file are for informational purposes only and
+                    do not modify the License. You may add Your own attribution
+                    notices within Derivative Works that You distribute, alongside
+                    or as an addendum to the NOTICE text from the Work, provided
+                    that such additional attribution notices cannot be construed
+                    as modifying the License.
+          
+                You may add Your own copyright statement to Your modifications and
+                may provide additional or different license terms and conditions
+                for use, reproduction, or distribution of Your modifications, or
+                for any such Derivative Works as a whole, provided Your use,
+                reproduction, and distribution of the Work otherwise complies with
+                the conditions stated in this License.
+          
+             5. Submission of Contributions. Unless You explicitly state otherwise,
+                any Contribution intentionally submitted for inclusion in the Work
+                by You to the Licensor shall be under the terms and conditions of
+                this License, without any additional terms or conditions.
+                Notwithstanding the above, nothing herein shall supersede or modify
+                the terms of any separate license agreement you may have executed
+                with Licensor regarding such Contributions.
+          
+             6. Trademarks. This License does not grant permission to use the trade
+                names, trademarks, service marks, or product names of the Licensor,
+                except as required for reasonable and customary use in describing the
+                origin of the Work and reproducing the content of the NOTICE file.
+          
+             7. Disclaimer of Warranty. Unless required by applicable law or
+                agreed to in writing, Licensor provides the Work (and each
+                Contributor provides its Contributions) on an "AS IS" BASIS,
+                WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+                implied, including, without limitation, any warranties or conditions
+                of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+                PARTICULAR PURPOSE. You are solely responsible for determining the
+                appropriateness of using or redistributing the Work and assume any
+                risks associated with Your exercise of permissions under this License.
+          
+             8. Limitation of Liability. In no event and under no legal theory,
+                whether in tort (including negligence), contract, or otherwise,
+                unless required by applicable law (such as deliberate and grossly
+                negligent acts) or agreed to in writing, shall any Contributor be
+                liable to You for damages, including any direct, indirect, special,
+                incidental, or consequential damages of any character arising as a
+                result of this License or out of the use or inability to use the
+                Work (including but not limited to damages for loss of goodwill,
+                work stoppage, computer failure or malfunction, or any and all
+                other commercial damages or losses), even if such Contributor
+                has been advised of the possibility of such damages.
+          
+             9. Accepting Warranty or Additional Liability. While redistributing
+                the Work or Derivative Works thereof, You may choose to offer,
+                and charge a fee for, acceptance of support, warranty, indemnity,
+                or other liability obligations and/or rights consistent with this
+                License. However, in accepting such obligations, You may act only
+                on Your own behalf and on Your sole responsibility, not on behalf
+                of any other Contributor, and only if You agree to indemnify,
+                defend, and hold each Contributor harmless for any liability
+                incurred by, or claims asserted against, such Contributor by reason
+                of your accepting any such warranty or additional liability.
+          
+             END OF TERMS AND CONDITIONS
+          
+             APPENDIX: How to apply the Apache License to your work.
+          
+                To apply the Apache License to your work, attach the following
+                boilerplate notice, with the fields enclosed by brackets "[]"
+                replaced with your own identifying information. (Don't include
+                the brackets!)  The text should be enclosed in the appropriate
+                comment syntax for the file format. We also recommend that a
+                file or class name and description of purpose be included on the
+                same "printed page" as the copyright notice for easier
+                identification within third-party archives.
+          
+             Copyright [yyyy] [name of copyright owner]
+          
+             Licensed under the Apache License, Version 2.0 (the "License");
+             you may not use this file except in compliance with the License.
+             You may obtain a copy of the License at
+          
+                 http://www.apache.org/licenses/LICENSE-2.0
+          
+             Unless required by applicable law or agreed to in writing, software
+             distributed under the License is distributed on an "AS IS" BASIS,
+             WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+             See the License for the specific language governing permissions and
+             limitations under the License.
+          MELLY_EOF
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          for attempt in 1 2 3; do
+            if python -m pip install --retries 5 -r requirements.txt; then exit 0; fi
+            sleep $((attempt * 15))
+          done
+          exit 1
+      - name: Test image processing
+        run: python -m unittest -v test_engine
+      - name: Verify real neural models (optional)
+        if: ${{ matrix.platform == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.verify_models }}
+        run: python verify_models.py
+      - name: Package desktop program
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name Melly-Colourisation-Restore --collect-all onnxruntime app.py
+          cp README.txt DDColor-LICENSE.txt dist/Melly-Colourisation-Restore/
+          mkdir -p output
+          if [ "${{ matrix.platform }}" = "Linux" ]; then
+            tar -czf output/Melly-Colourisation-Restore-Linux.tar.gz -C dist Melly-Colourisation-Restore
+          else
+            python -c "import shutil; shutil.make_archive('output/Melly-Colourisation-Restore-Windows','zip','dist','Melly-Colourisation-Restore')"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Melly-Colourisation-Restore-${{ matrix.platform }}
+          path: output/*
+          if-no-files-found: error
